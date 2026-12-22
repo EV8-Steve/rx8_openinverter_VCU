@@ -6,6 +6,18 @@ This project is an open-source Vehicle Control Unit (VCU) developed specifically
 
 The VCU sits between the vehicle's original controls and instrumentation and an **OpenInverter STM32-Foc based motor controller**, providing the vehicle-level logic required to make the electric drivetrain behave like an integrated part of the car.
 
+## VCU firmware Beta 2.2
+
+Changes since Beta 2.1
+
+* **Watchdog.** The Nano R4 requests a 1000 ms watchdog timeout at startup and refreshes it after each complete pass through the main loop.
+* **Inverter CAN counters.** Both rolling counters advance when the CAN driver accepts the command frame. If the transmitter is busy or the write fails, the next attempt uses the same counter values.
+* **Paddle shifts.** The first debounced press starts the shift immediately. Pressing the same paddle again before neutral selects a rev-match target two gears from the starting gear (for example, fifth to third). If the second step would exceed the gearbox limits, the original target stands.
+* **Throttle fault recovery.** The previous below-100 threshold was outside the mapped throttle range. Recovery now requires both channels to stay within 50 mapped counts of their respective idle values and within their raw range limits for one second. Each idle value accounts for the channel's inversion setting.
+* **Pinout documentation.** The input and oil-pump pin assignments now match the sketch. See [Inputs](#inputs), [Digital Inputs](#digital-inputs) and [Oil Pump](#oil-pump).
+
+When building this version, use the supplied `R7FA4M1_CAN.cpp` and `R7FA4M1_CAN.h` in place of the Arduino_CAN library's copies.
+
 ---
 
 ## Overview
@@ -85,6 +97,8 @@ A paddle press initiates the shift. The VCU then manages the remainder of the se
 ```
 
 The paddle does **not** need to remain pressed after the shift has been initiated.
+
+A single tap still starts immediately. A second tap in the same direction retargets the active shift to two gears from the original gear only if it arrives before the neutral switch activates. Presses after neutral is reached do not retarget or queue another shift during the active sequence. At the first- or fifth-gear limit, the first immediate shift proceeds and an out-of-range second step is ignored.
 
 ### Rev matching
 
@@ -224,7 +238,7 @@ The VCU communicates with the OpenInverter controller over a **500 kbit/s CAN bu
 
 | Parameter  | Value         |
 | ---------- | ------------- |
-| CAN ID     | `0x300`       |
+| CAN ID     | `0x3F`        |
 | Period     | 10 ms         |
 | Bus speed  | 500 kbps      |
 | Byte order | Little-endian |
@@ -264,7 +278,7 @@ Reflection : None
 Final XOR  : None
 ```
 
-Two independent 2-bit rolling counters are incremented on each transmitted frame.
+Both 2-bit rolling counters advance modulo four when `CAN.write()` returns a positive result.
 
 The OpenInverter firmware remains responsible for the final torque/current control and associated safety limits.
 
@@ -456,8 +470,9 @@ Protection and filtering include:
 
 | Input              | Pin |
 | ------------------ | --- |
-| Throttle channel 1 | A0  |
-| Throttle channel 2 | A1  |
+| Throttle channel 1 | A4  |
+| Throttle channel 2 | A3  |
+| Regen input        | A2  |
 
 Typical pedal characteristics:
 
@@ -488,9 +503,10 @@ The current documented inputs are:
 
 | Pin | Function  |
 | --- | --------- |
-| D4  | Gear UP   |
-| D5  | Gear DOWN |
-| D7  | Neutral   |
+| D7  | Gear UP       |
+| D8  | Gear DOWN     |
+| D9  | Neutral       |
+| D12 | Brake switch  |
 
 Inputs use external pulldown resistors and software debounce.
 
@@ -503,7 +519,7 @@ Inputs use external pulldown resistors and software debounce.
 The VCU includes an auxiliary output for oil-pump control.
 
 ```text
-Output: D6
+Output: D13
 ```
 
 The output drives a logic-level N-channel MOSFET configured as a low-side switch.
@@ -576,6 +592,8 @@ Timing is non-blocking and based on the Arduino timing facilities.
 | Torque ramp calculations |      10 ms |
 
 The 10 ms control period is also the basis for the torque-ramp tuning system.
+
+The WDT library rounds the requested 1000 ms timeout up to a supported hardware interval. The sketch refreshes the watchdog at the end of the main loop.
 
 Torque ramp parameters are therefore expressed as:
 

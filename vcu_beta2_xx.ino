@@ -1,7 +1,20 @@
+/*
+  RX-8 EV VCU - Beta 2.2
 
+  Build with the supplied R7FA4M1_CAN.cpp and R7FA4M1_CAN.h in the Arduino_CAN library.
 
+  Changes since Beta 2.1
+  - Nano R4 watchdog: request a 1000 ms timeout and refresh after each complete loop.
+  - Both inverter CAN rolling counters advance only when CAN.write() accepts the frame.
+  - The first debounced paddle press starts a one-gear shift immediately. A second
+    press of the same paddle before neutral can retarget rev matching two gears
+    from the starting gear. An out-of-range second step keeps the one-gear target.
+  - Throttle fault recovery now uses each channel's mapped idle value, including
+    inversion. Both channels must stay within 50 mapped counts of idle and pass
+    their raw range checks for the 1 s recovery interval.
+  - README pin assignments corrected to match the sketch.
 
-/*Beta 2.1 - NOTE MUST NOW USE MODIFIED FILES (R7FAM1_CAN.cpp & R7FAM1_CAN.h) IN PLACE OF THE CORE FILES IN THE ARDUINO_CAN LIBARY
+  Beta 2.1 history
 
   Replaced pcmburst based on timings as it was not great some can sends missed or mistimed, modified Arudino_CAN libary expose when message tx was succesfull, 
   CAN send now deterministic with each frame sent on succusful transmit of previous, Also increased frequencey of pcm201 frames to smooth dash needle movementsfollowing frames now transmit once previous sent sucesfully.
@@ -38,6 +51,7 @@
 
 #include <Arduino.h>
 #include <Arduino_CAN.h>
+#include <WDT.h>
 
 #include <CanUtil.h>
 #include <R7FA4M1_CAN.h>
@@ -83,6 +97,7 @@ struct DebounceInput {
 // ------------------------------------------------------------
 
 #define SHIFT_MAX_TIME 3000              // ms - safety timeout
+#define VCU_WATCHDOG_TIMEOUT_MS 1000
 #define GEAR_CONFIRM_TIME 50
 #define GEAR_ENGAGED_CONFIRM_TIME 75
 #define NEUTRAL_EXIT_CONFIRM_TIME 1000
@@ -111,7 +126,9 @@ struct DebounceInput {
 // Throttle
 // ------------------------------------------------------------
 
-#define THROTTLE_IDLE_THRESHOLD 100
+#define THROTTLE_MAPPED_MIN 200
+#define THROTTLE_MAPPED_MAX 3500
+#define THROTTLE_IDLE_TOLERANCE 50
 #define THROTTLE_FAULT_CLEAR_TIME 1000     // ms
 #define THROTTLE_RAW_MARGIN 40
 
@@ -393,6 +410,7 @@ enum ShiftDirection {
 
 ShiftState shiftState = SHIFT_IDLE;
 ShiftDirection shiftDirection = SHIFT_NONE;
+bool shiftDoubleTapHandled = false;
 
 
 // ------------------------------------------------------------
@@ -647,11 +665,31 @@ void updateDebounce(DebounceInput &input)
   input.lastReading = reading;
 }
 
+bool throttleChannelAtIdle(uint16_t scaled, bool inverted)
+{
+  uint16_t idleMappedValue = inverted
+    ? (4095 - THROTTLE_MAPPED_MIN)
+    : THROTTLE_MAPPED_MIN;
+
+  uint16_t lowerLimit =
+    (idleMappedValue > THROTTLE_IDLE_TOLERANCE)
+      ? (idleMappedValue - THROTTLE_IDLE_TOLERANCE)
+      : 0;
+
+  uint16_t upperLimit = idleMappedValue + THROTTLE_IDLE_TOLERANCE;
+  if (upperLimit > 4095)
+    upperLimit = 4095;
+
+  return scaled >= lowerLimit && scaled <= upperLimit;
+}
+
 // ============================================================
 // FUNCTION PROTOTYPES
 // ============================================================
 
 inline bool sendFrame(uint16_t id, uint8_t dlc, uint8_t *data);
+void startShift(ShiftDirection direction);
+void handleShiftPress(ShiftDirection direction);
 
 // ------------------------------------------------------------
 // Odometer calculation
@@ -747,8 +785,80 @@ void calcGear() {
   Ratioact = learnedRatio[Gear];
 }
 
+void startShift(ShiftDirection direction) {
+  if (shiftState != SHIFT_IDLE || direction == SHIFT_NONE)
+    return;
+
+  // Get the freshest possible gear estimate before choosing a target.
+  calcGear();
+
+  if (Gear < 1 || Gear > 5)
+    return;
+
+  int directionStep = (direction == SHIFT_UP) ? 1 : -1;
+  int targetGear = Gear + directionStep;
+
+  if (targetGear < 1 || targetGear > 5)
+    return;
+
+  latchedGear = Gear;
+  shiftDirection = direction;
+  shiftTargetGear = targetGear;
+  shiftTargetRatio = learnedRatio[shiftTargetGear];
+  targetGearSeen = false;
+  targetGearTimer = 0;
+  gearEngagedSeen = false;
+  gearEngagedTimer = 0;
+  neutralExitTimer = 0;
+  shiftStartTime = millis();
+  shiftDoubleTapHandled = false;
+
+  // Apply the cut in the same command cycle that starts this shift.
+  shiftTorqueCut = true;
+  shiftCruiseEnable = false;
+  shiftCruiseTarget = 0;
+  shiftState = SHIFT_TORQUE_CUT;
+}
+
+
+void handleShiftPress(ShiftDirection direction) {
+  if (direction == SHIFT_NONE)
+    return;
+
+  if (shiftState == SHIFT_IDLE) {
+    startShift(direction);
+    return;
+  }
+
+  if (direction != shiftDirection || shiftDoubleTapHandled)
+    return;
+
+  // The second press must arrive before the neutral switch is activated.
+  if (shiftState != SHIFT_TORQUE_CUT ||
+      gearNBtn.stableState || gearNBtn.lastReading)
+    return;
+
+  int directionStep = (direction == SHIFT_UP) ? 1 : -1;
+  int doubleTargetGear = latchedGear + (directionStep * 2);
+
+  // The immediate first shift is already underway; ignore an out-of-range second step.
+  if (doubleTargetGear < 1 || doubleTargetGear > 5) {
+    shiftDoubleTapHandled = true;
+    return;
+  }
+
+  // Retarget only while torque is cut and the gearbox is not yet in neutral.
+  shiftTargetGear = doubleTargetGear;
+  shiftTargetRatio = learnedRatio[shiftTargetGear];
+  targetGearSeen = false;
+  targetGearTimer = 0;
+  shiftDoubleTapHandled = true;
+}
+
+
 void abortShift() {
   shiftDirection = SHIFT_NONE;
+  shiftDoubleTapHandled = false;
   shiftTargetGear = 0;
   shiftTargetRatio = 0;
   shiftBaseTarget = 0;
@@ -1610,15 +1720,15 @@ void sendOpenInverterCommand() {
     map(throttle1_raw,
         throttle1Min,
         throttle1Max,
-        200,
-        3500);
+        THROTTLE_MAPPED_MIN,
+        THROTTLE_MAPPED_MAX);
 
   throttle2_scaled =
     map(throttle2_raw,
         throttle2Min,
         throttle2Max,
-        200,
-        3500);
+        THROTTLE_MAPPED_MIN,
+        THROTTLE_MAPPED_MAX);
 
   // Optional inversion
   if (invertThrottle1) {
@@ -1651,7 +1761,8 @@ void sendOpenInverterCommand() {
   // Determine idle BEFORE any modification
   // -----------------------------
   bool throttleAtIdle =
-    (throttle1_scaled < THROTTLE_IDLE_THRESHOLD) && (throttle2_scaled < THROTTLE_IDLE_THRESHOLD);
+    throttleChannelAtIdle(throttle1_scaled, invertThrottle1) &&
+    throttleChannelAtIdle(throttle2_scaled, invertThrottle2);
 
   // -----------------------------
   // Fault handling
@@ -1793,17 +1904,17 @@ void sendOpenInverterCommand() {
 
 
   ///// ----- Rolling counters -----
-  canrun1 = (canrun1 + 1) & 0x03;
-  canrun2 = (canrun2 + 1) & 0x03;
+  uint8_t nextCanrun1 = (canrun1 + 1) & 0x03;
+  uint8_t nextCanrun2 = (canrun2 + 1) & 0x03;
 
   // ----- Pack Little Endian frame -----
   uint64_t msg64 = 0;
   msg64 |= (uint64_t)pot;
   msg64 |= (uint64_t)pot2 << 12;
   msg64 |= (uint64_t)(canio & 0x3F) << 24;
-  msg64 |= (uint64_t)(canrun1 & 0x03) << 30;
+  msg64 |= (uint64_t)(nextCanrun1 & 0x03) << 30;
   msg64 |= (uint64_t)(cruiseTarget & 0x3FFF) << 32;
-  msg64 |= (uint64_t)(canrun2 & 0x03) << 46;
+  msg64 |= (uint64_t)(nextCanrun2 & 0x03) << 46;
   msg64 |= (uint64_t)(regenPreset & 0xFF) << 48;
 
   uint8_t payload[8];
@@ -1850,7 +1961,13 @@ void sendOpenInverterCommand() {
   }
   CanMsg msg(INVERTER_CMD_ID, 8, payload);
 
-if (CAN.txReady() && CAN.write(msg)) {
+int txResult = 0;
+if (CAN.txReady())
+  txResult = CAN.write(msg);
+
+if (txResult > 0) {
+    canrun1 = nextCanrun1;
+    canrun2 = nextCanrun2;
     canTxCount++;
     lastTxID = msg.id;
 }
@@ -1859,6 +1976,12 @@ if (CAN.txReady() && CAN.write(msg)) {
 
 void setup() {
   Serial.begin(500000);
+
+  if (!WDT.begin(VCU_WATCHDOG_TIMEOUT_MS)) {
+    Serial.println("Watchdog init failed; VCU halted");
+    while (1)
+      ;
+  }
 
   serialConsoleInit();
   settingsLoad();
@@ -1920,55 +2043,17 @@ void loop() {
 bool upEdge =
   upPressed &&
   !lastUpState &&
-  shiftState == SHIFT_IDLE &&
   !combinedTCButtonHold;
 
 bool downEdge =
   downPressed &&
   !lastDownState &&
-  shiftState == SHIFT_IDLE &&
   !combinedTCButtonHold;
 
-  if (upEdge || downEdge) {
-    // Get the freshest possible gear estimate
-    calcGear();
-
-    bool validUpshift =
-      upEdge && Gear >= 1 && Gear < 5;
-
-    bool validDownshift =
-      downEdge && Gear > 1 && Gear <= 5;
-
-    if (validUpshift || validDownshift) {
-      // Remember the gear we're leaving
-      latchedGear = Gear;
-
-      // Remember direction
-      if (validUpshift)
-        shiftDirection = SHIFT_UP;
-      else
-        shiftDirection = SHIFT_DOWN;
-
-      // Calculate target once
-      if (shiftDirection == SHIFT_UP)
-        shiftTargetGear = latchedGear + 1;
-      else
-        shiftTargetGear = latchedGear - 1;
-
-      shiftTargetGear = constrain(shiftTargetGear, 1, 5);
-      shiftTargetRatio = learnedRatio[shiftTargetGear];
-      targetGearSeen = false;
-      targetGearTimer = 0;
-
-      gearEngagedSeen = false;
-      gearEngagedTimer = 0;
-      neutralExitTimer = 0;
-
-      shiftStartTime = millis();
-
-      shiftState = SHIFT_TORQUE_CUT;
-    }
-  }
+  if (upEdge && !downEdge)
+    handleShiftPress(SHIFT_UP);
+  else if (downEdge && !upEdge)
+    handleShiftPress(SHIFT_DOWN);
 
   lastUpState = upPressed;
   lastDownState = downPressed;
@@ -2200,4 +2285,7 @@ while (now - lastPCM201Update >= 50) {
       lastRxSnapshot = canRxCount;
     }
   }
+
+  // Refresh only after this loop pass has completed its scheduled work.
+  WDT.refresh();
 }
